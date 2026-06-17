@@ -12,6 +12,7 @@ import {
   type SubjectArea,
   type Applicability,
 } from "./database/circulars.js";
+import { fetchAcDetails, searchFaaRecentAcs } from "./utils/faa-fetch.js";
 import {
   getProfile,
   saveProfile,
@@ -198,8 +199,18 @@ server.tool(
       .optional()
       .default("all")
       .describe("Filter results by airport type applicability"),
+    date_after: z
+      .string()
+      .optional()
+      .describe(
+        "Only return ACs issued on or after this date. Format: YYYY-MM-DD (e.g., '2024-01-01' for the last ~2 years, '2025-06-17' for the last year)."
+      ),
+    date_before: z
+      .string()
+      .optional()
+      .describe("Only return ACs issued on or before this date. Format: YYYY-MM-DD."),
   },
-  async ({ query, applicability }) => {
+  async ({ query, applicability, date_after, date_before }) => {
     let results = searchCirculars(query);
 
     if (applicability && applicability !== "all") {
@@ -208,18 +219,28 @@ server.tool(
       );
     }
 
-    if (results.length === 0) {
-      return {
-        content: [
-          {
-            type: "text",
-            text: `No advisory circulars found matching "${query}". Try a different keyword or use list_circulars_by_subject to browse by category.`,
-          },
-        ],
-      };
+    if (date_after) {
+      const after = new Date(date_after);
+      results = results.filter((ac) => new Date(ac.issue_date) >= after);
     }
 
-    const header = `Found ${results.length} advisory circular${results.length !== 1 ? "s" : ""} matching "${query}":\n`;
+    if (date_before) {
+      const before = new Date(date_before);
+      results = results.filter((ac) => new Date(ac.issue_date) <= before);
+    }
+
+    if (results.length === 0) {
+      let msg = `No advisory circulars found matching "${query}"`;
+      if (date_after) msg += ` issued after ${date_after}`;
+      if (date_before) msg += ` issued before ${date_before}`;
+      msg +=
+        ".\n\nThe local database covers ACs through 2022. For more recent ACs, use search_faa_recent_acs to query the FAA website directly.";
+      return { content: [{ type: "text", text: msg }] };
+    }
+
+    let header = `Found ${results.length} advisory circular${results.length !== 1 ? "s" : ""} matching "${query}"`;
+    if (date_after) header += ` issued after ${date_after}`;
+    header += ":\n";
     const items = results.map((ac) => formatAC(ac, false)).join("\n\n---\n\n");
     return { content: [{ type: "text", text: header + "\n" + items }] };
   }
@@ -608,6 +629,113 @@ server.tool(
     }
 
     return { content: [{ type: "text", text: msg }] };
+  }
+);
+
+server.tool(
+  "fetch_ac_from_faa",
+  "Fetch details for a specific FAA Advisory Circular directly from the FAA website. Use this for ACs that may be too recent for the local database, or to verify current status of any AC.",
+  {
+    ac_number: z
+      .string()
+      .describe("AC number to look up on the FAA website, e.g. '150/5370-10H' or '150/5200-28F'"),
+  },
+  async ({ ac_number }) => {
+    // Check local DB first
+    const local = getCircularByNumber(ac_number);
+
+    const fetched = await fetchAcDetails(ac_number);
+
+    if (!fetched.fetch_success) {
+      let msg = `Could not retrieve AC ${ac_number} from the FAA website.\n${fetched.note ?? ""}`;
+      if (local) {
+        msg +=
+          `\n\nFound in local database:\n\n` + formatAC(local, true);
+      } else {
+        msg += `\n\nFAA page (may work in browser): ${fetched.faa_url}`;
+        msg += `\nEstimated PDF URL: ${fetched.pdf_url}`;
+      }
+      return { content: [{ type: "text", text: msg }] };
+    }
+
+    const lines: string[] = [];
+
+    if (local) {
+      lines.push(`**AC ${local.number}** (from local database + FAA verification)\n`);
+      lines.push(formatAC(local, true));
+      if (fetched.issue_date && fetched.issue_date !== local.issue_date) {
+        lines.push(`\nNote: FAA website shows issue date as ${fetched.issue_date} — local database has ${local.issue_date}.`);
+      }
+      if (fetched.status && fetched.status !== local.status) {
+        lines.push(`Note: FAA website shows status as "${fetched.status}" — local database has "${local.status}". The FAA data takes precedence.`);
+      }
+    } else {
+      // Not in local DB — show what we got from FAA
+      lines.push(`**AC ${ac_number}** — fetched live from FAA\n`);
+      if (fetched.title) lines.push(`Title: ${fetched.title}`);
+      if (fetched.issue_date) lines.push(`Issued: ${fetched.issue_date}`);
+      if (fetched.status) lines.push(`Status: ${fetched.status.toUpperCase()}`);
+      lines.push(`FAA Page: ${fetched.faa_url}`);
+      lines.push(`PDF Download: ${fetched.pdf_url}`);
+      lines.push(
+        `\nThis AC is not in the local database. Use bookmark_circular after searching for it, or note it manually.`
+      );
+    }
+
+    return { content: [{ type: "text", text: lines.join("\n") }] };
+  }
+);
+
+server.tool(
+  "search_faa_recent_acs",
+  "Search the FAA website directly for advisory circulars issued after a given date. Use this to find ACs that may be too recent for the local database (which covers through 2022).",
+  {
+    date_after: z
+      .string()
+      .describe(
+        "Find ACs issued after this date. Format: YYYY-MM-DD. Example: '2025-01-01' for ACs issued in the last ~18 months."
+      ),
+    keyword: z
+      .string()
+      .optional()
+      .describe("Optional keyword to filter results (e.g., 'construction', 'arff', 'markings')"),
+  },
+  async ({ date_after, keyword }) => {
+    const after = new Date(date_after);
+    if (isNaN(after.getTime())) {
+      return {
+        content: [{ type: "text", text: `Invalid date "${date_after}". Use format YYYY-MM-DD, e.g. "2025-01-01".` }],
+      };
+    }
+
+    const { results, note } = await searchFaaRecentAcs(after, keyword);
+
+    if (results.length === 0) {
+      const msg =
+        `${note}\n\n` +
+        `You can also browse recent ACs manually at:\n` +
+        `https://www.faa.gov/airports/resources/advisory_circulars/\n\n` +
+        `To look up a specific recent AC number you already know, use fetch_ac_from_faa.`;
+      return { content: [{ type: "text", text: msg }] };
+    }
+
+    const header = `${note}\n\n`;
+    const items = results
+      .map((r) => {
+        const lines = [`**AC ${r.number}**${r.title ? ` — ${r.title}` : ""}`];
+        if (r.issue_date) lines.push(`Issued: ${r.issue_date}`);
+        lines.push(`FAA Page: ${r.faa_url}`);
+        lines.push(`PDF: ${r.pdf_url}`);
+        return lines.join("\n");
+      })
+      .join("\n\n---\n\n");
+
+    const footer =
+      `\n\n---\n` +
+      `To get full details on any of these, use get_circular_details (if in local DB) or fetch_ac_from_faa.\n` +
+      `To track one, use bookmark_circular with the AC number.`;
+
+    return { content: [{ type: "text", text: header + items + footer }] };
   }
 );
 
