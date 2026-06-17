@@ -1,0 +1,21 @@
+{
+  "name": "faa-advisory-circular-mcp",
+  "version": "1.0.0",
+  "description": "MCP server for searching and managing FAA Advisory Circulars for airport operators (Part 139 and General Aviation)",
+  "type": "module",
+  "main": "dist/index.js",
+  "scripts": {
+    "build": "tsc",
+    "start": "node dist/index.js",
+    "dev": "node --watch dist/index.js",
+    "prepare": "npm run build"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.12.0",
+    "zod": "^3.23.8"
+  },
+  "devDependencies": {
+    "@types/node": "^20.0.0",
+    "typescript": "^5.8.0"
+  }
+}
